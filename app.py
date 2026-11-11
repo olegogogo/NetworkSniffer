@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Local ICMP monitoring, using only Python's standard library and iputils ping."""
 import argparse
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -81,6 +80,10 @@ class Store:
                 rtt_min REAL, rtt_avg REAL, rtt_max REAL, state TEXT NOT NULL, error TEXT)''')
             db.execute('CREATE INDEX IF NOT EXISTS measurements_host_time ON measurements(host, timestamp)')
             db.execute('CREATE INDEX IF NOT EXISTS measurements_time ON measurements(timestamp)')
+            columns = {row['name'] for row in db.execute('PRAGMA table_info(measurements)')}
+            if 'mode' not in columns:
+                db.execute("ALTER TABLE measurements ADD COLUMN mode TEXT NOT NULL DEFAULT 'periodic'")
+            db.execute('CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
         self.cleanup()
 
     @contextmanager
@@ -102,6 +105,15 @@ class Store:
         with self.connect() as db:
             db.execute(f"INSERT INTO measurements ({','.join(keys)}) VALUES ({','.join('?' for _ in keys)})", tuple(result.values()))
 
+    def get_mode(self):
+        with self.connect() as db:
+            row = db.execute("SELECT value FROM settings WHERE key='mode'").fetchone()
+        return row['value'] if row else 'periodic'
+
+    def set_mode(self, mode):
+        with self.connect() as db:
+            db.execute("INSERT INTO settings(key,value) VALUES ('mode',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (mode,))
+
     def latest(self):
         with self.connect() as db:
             return {host: dict(row) if (row := db.execute(
@@ -116,7 +128,7 @@ class Store:
                 100.0 * (SUM(sent) - SUM(received)) / NULLIF(SUM(sent), 0) AS loss,
                 MIN(rtt_min) AS rtt_min, MAX(rtt_max) AS rtt_max,
                 SUM(rtt_avg * received) / NULLIF(SUM(CASE WHEN rtt_avg IS NOT NULL THEN received ELSE 0 END), 0) AS rtt_avg,
-                COUNT(*) AS samples,
+                COUNT(*) AS samples, GROUP_CONCAT(DISTINCT mode) AS modes,
                 SUM(CASE WHEN state IN ('error','dns_error','timeout') THEN 1 ELSE 0 END) AS errors
                 FROM measurements WHERE timestamp >= ? GROUP BY host, CAST(timestamp / ? AS INTEGER)
                 ORDER BY timestamp''', (bucket, bucket, time.time() - hours * 3600, bucket)).fetchall()
@@ -127,27 +139,76 @@ class Store:
         return dict(hours=hours, bucket_seconds=bucket, series=series)
 
 
-def monitor(store, stop):
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        while not stop.is_set():
-            started = time.monotonic()
-            try:
-                for result in pool.map(probe, HOSTS):
-                    store.save(result)
-                store.cleanup()
-            except Exception:
-                logging.exception('Ошибка цикла мониторинга')
-            stop.wait(max(0, INTERVAL - (time.monotonic() - started)))
+class MonitorSettings:
+    def __init__(self, store):
+        self.store = store
+        self.condition = threading.Condition()
+        self.mode = store.get_mode()
+
+    def snapshot(self):
+        with self.condition:
+            return dict(mode=self.mode, interval_seconds=INTERVAL if self.mode == 'periodic' else 0)
+
+    def update(self, mode):
+        if mode not in ('periodic', 'continuous'):
+            raise ValueError('Допустимые режимы: periodic, continuous')
+        with self.condition:
+            self.store.set_mode(mode)
+            self.mode = mode
+            self.condition.notify_all()
+            return self.snapshot()
+
+    def wait_after(self, started, stop, failed=False):
+        with self.condition:
+            while not stop.is_set():
+                interval = INTERVAL if self.mode == 'periodic' else (1 if failed else 0)
+                remaining = started + interval - time.monotonic()
+                if remaining <= 0:
+                    return
+                self.condition.wait(timeout=min(remaining, 0.25))
 
 
-def handler_for(store):
+def monitor_host(store, stop, settings, host):
+    while not stop.is_set():
+        started = time.monotonic()
+        failed = False
+        mode = settings.snapshot()['mode']
+        try:
+            result = probe(host)
+            result['mode'] = mode
+            store.save(result)
+            failed = result['state'] in ('error', 'dns_error')
+        except Exception:
+            failed = True
+            logging.exception('Ошибка замера %s', host)
+        settings.wait_after(started, stop, failed)
+
+
+def monitor(store, stop, settings):
+    workers = [threading.Thread(target=monitor_host, args=(store, stop, settings, host),
+                                name=f'ping-{host}', daemon=True) for host in HOSTS]
+    for worker in workers:
+        worker.start()
+    while not stop.wait(3600):
+        try:
+            store.cleanup()
+        except Exception:
+            logging.exception('Ошибка очистки истории')
+    for worker in workers:
+        worker.join(timeout=18)
+
+
+def handler_for(store, settings=None):
+    settings = settings or MonitorSettings(store)
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             parsed = urlparse(self.path)
             try:
                 if parsed.path == '/api/status':
-                    return self.json_response(dict(server_time=time.time(), interval_seconds=INTERVAL,
+                    return self.json_response(dict(server_time=time.time(), **settings.snapshot(),
                                                    hosts=store.latest()))
+                if parsed.path == '/api/settings':
+                    return self.json_response(settings.snapshot())
                 if parsed.path == '/api/history':
                     try:
                         hours = int(parse_qs(parsed.query).get('hours', ['24'])[0])
@@ -166,6 +227,29 @@ def handler_for(store):
             except Exception:
                 logging.exception('Ошибка HTTP')
                 self.json_response({'error': 'Внутренняя ошибка сервера'}, 500)
+
+        def do_POST(self):
+            if urlparse(self.path).path != '/api/settings':
+                return self.json_response({'error': 'Не найдено'}, 404)
+            # Only same-origin JSON requests may change local settings.
+            origin = self.headers.get('Origin')
+            if origin and origin != f"http://{self.headers.get('Host')}":
+                return self.json_response({'error': 'Недопустимый источник запроса'}, 403)
+            try:
+                size = int(self.headers.get('Content-Length', '0'))
+                if not 0 < size <= 1024 or self.headers.get_content_type() != 'application/json':
+                    raise ValueError('Ожидается JSON с режимом проверок')
+                self.connection.settimeout(5)
+                data = json.loads(self.rfile.read(size))
+                if not isinstance(data, dict) or set(data) != {'mode'} or not isinstance(data['mode'], str):
+                    raise ValueError('Ожидается объект с полем mode')
+                result = settings.update(data['mode'])
+            except (ValueError, TimeoutError) as exc:
+                return self.json_response({'error': str(exc)}, 400)
+            except Exception:
+                logging.exception('Ошибка сохранения настроек')
+                return self.json_response({'error': 'Не удалось сохранить настройки'}, 500)
+            self.json_response(result)
 
         def respond(self, body, mime, status=200):
             self.send_response(status)
@@ -194,10 +278,11 @@ def main():
     if not shutil.which('ping'):
         parser.error('Не найден ping. Установите пакет iputils-ping.')
     store = Store(args.db)
-    server = ThreadingHTTPServer(('127.0.0.1', args.port), handler_for(store))
+    settings = MonitorSettings(store)
+    server = ThreadingHTTPServer(('127.0.0.1', args.port), handler_for(store, settings))
     server.daemon_threads = True
     stop = threading.Event()
-    worker = threading.Thread(target=monitor, args=(store, stop), name='monitor', daemon=True)
+    worker = threading.Thread(target=monitor, args=(store, stop, settings), name='monitor', daemon=True)
     def interrupt(signum, frame):
         raise KeyboardInterrupt
     signal.signal(signal.SIGTERM, interrupt)

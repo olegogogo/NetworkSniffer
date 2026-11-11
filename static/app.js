@@ -2,7 +2,7 @@
 const hosts = ['10.69.0.65', '10.69.0.1', 'google.com'];
 const names = {up:'Доступен', partial:'Есть потери', down:'Нет ответов', dns_error:'Ошибка DNS', error:'Ошибка замера', timeout:'Тайм-аут'};
 const $ = id => document.getElementById(id);
-let latest = null, history = null, serverOffset = 0, busy = false;
+let latest = null, history = null, serverOffset = 0, busy = false, savingMode = false;
 const num = value => value == null ? '—' : Number(value).toLocaleString('ru-RU', {maximumFractionDigits:1});
 const date = ts => new Date(ts * 1000).toLocaleString('ru-RU');
 const esc = text => String(text).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -13,7 +13,7 @@ function renderCards() {
     return `<article class="card"><div class="card-top"><span class="host">${host}</span><span class="badge ${stale ? '' : m?.state || ''}">${stale ? 'Данные устарели' : names[m?.state] || 'Ожидание'}</span></div><div class="metrics"><div class="metric"><small>Средний пинг</small><span class="value">${num(m?.rtt_avg)}</span><span class="unit">мс</span></div><div class="metric"><small>Потери</small><span class="value">${num(m?.loss)}</span><span class="unit">%</span></div></div><div class="card-bottom">${m ? `${date(m.timestamp)} · ответов ${m.received} из ${m.sent}` : 'Ожидание первого замера…'}</div>${m?.error ? `<div class="error-detail">${esc(m.error)}</div>` : ''}</article>`;
   }).join('');
 }
-function plot(points, key, hours, now) {
+function plot(points, key, hours, now, host) {
   const valid = points.filter(p => p[key] != null);
   if (!valid.length) return '<div class="empty">Нет данных за выбранный период</div>';
   const w=500, h=160, left=40, right=12, top=12, bottom=30;
@@ -35,18 +35,136 @@ function plot(points, key, hours, now) {
     if(p[key]==null){flush();return;}
     if(i && p.timestamp-points[i-1].timestamp>history.bucket_seconds*1.8) flush();
     segment.push(`${x(p.timestamp)},${y(p[key])}`);
-    paths+=`<circle cx="${x(p.timestamp)}" cy="${y(p[key])}" r="2.4" fill="${color}"><title>${esc(date(p.timestamp))}: ${num(p[key])} ${key==='loss'?'%':'мс'}; пакетов ${p.sent}, ответов ${p.received}; ошибок ${p.errors}</title></circle>`;
+    paths+=`<circle data-point="${i}" cx="${x(p.timestamp)}" cy="${y(p[key])}" r="2.4" fill="${color}"></circle>`;
   });flush();
-  return `<svg viewBox="0 0 ${w} ${h}" role="img" aria-label="${key==='loss'?'Потери пакетов в процентах':'Средний пинг в миллисекундах'}">${grid}${paths}</svg>`;
+  return `<svg class="interactive-plot" data-host="${host}" data-key="${key}" viewBox="0 0 ${w} ${h}" tabindex="0" role="group" aria-label="${host}: ${key==='loss'?'Потери пакетов в процентах':'Средний пинг в миллисекундах'}. Наведите курсор или используйте стрелки для выбора точки.">${grid}${paths}<line class="chart-cursor" y1="${top}" y2="${h-bottom}" hidden /></svg>`;
 }
 function renderCharts(){
+  const selected=inspectedPoint ? {...inspectedPoint} : null;
+  const focused=document.activeElement?.matches('.interactive-plot') ? {...document.activeElement.dataset} : null;
   const now=Date.now()/1000+serverOffset;
   $('charts').innerHTML=hosts.map(host=>{
     const points=history?.series[host] || [];
     const errors=points.reduce((sum,p)=>sum+p.errors,0);
-    return `<article class="chart-row"><div class="chart-heading"><strong>${host}</strong><span class="chart-note">${history ? `Шаг графика: ${history.bucket_seconds} с${errors ? ` · ошибок замера: ${errors}`:''}`:'Загрузка истории…'}</span></div><div class="plots"><div><div class="plot-label"><span></span>Средний пинг · мс</div>${plot(points,'rtt_avg',history?.hours||24,now)}</div><div><div class="plot-label loss"><span></span>Потери пакетов · %</div>${plot(points,'loss',history?.hours||24,now)}</div></div></article>`;
+    return `<article class="chart-row"><div class="chart-heading"><strong>${host}</strong><span class="chart-note">${history ? `Шаг графика: ${history.bucket_seconds} с${errors ? ` · ошибок замера: ${errors}`:''}`:'Загрузка истории…'}</span></div><div class="plots"><div><div class="plot-label"><span></span>Средний пинг · мс</div>${plot(points,'rtt_avg',history?.hours||24,now,host)}</div><div><div class="plot-label loss"><span></span>Потери пакетов · %</div>${plot(points,'loss',history?.hours||24,now,host)}</div></div></article>`;
   }).join('');
+  inspectedPoint=selected;
+  if(focused){
+    const svg=Array.from(document.querySelectorAll('.interactive-plot')).find(el=>el.dataset.host===focused.host && el.dataset.key===focused.key);
+    svg?.focus({preventScroll:true});
+  }
+  restoreChartPoint();
 }
+// Keep the inspected timestamp selected while live data redraws the SVGs.
+let inspectedPoint = null;
+const tooltip = document.createElement('div');
+tooltip.id='chart-tooltip';
+tooltip.className='chart-tooltip';
+tooltip.setAttribute('role','tooltip');
+tooltip.hidden=true;
+document.body.appendChild(tooltip);
+function hideChartPoint(){
+  inspectedPoint=null;
+  tooltip.hidden=true;
+  document.querySelectorAll('.chart-selected').forEach(p=>p.classList.remove('chart-selected'));
+  document.querySelectorAll('.chart-cursor').forEach(p=>p.setAttribute('hidden',''));
+}
+function showChartPoint(svg, index){
+  const {host,key}=svg.dataset;
+  const p=history?.series[host]?.[index];
+  const circle=svg.querySelector(`[data-point="${index}"]`);
+  if(!p || !circle){hideChartPoint();return;}
+  document.querySelectorAll('.chart-selected').forEach(el=>el.classList.remove('chart-selected'));
+  document.querySelectorAll('.chart-cursor').forEach(el=>el.setAttribute('hidden',''));
+  circle.classList.add('chart-selected');
+  const guide=svg.querySelector('.chart-cursor');
+  guide.setAttribute('x1',circle.getAttribute('cx'));
+  guide.setAttribute('x2',circle.getAttribute('cx'));
+  guide.removeAttribute('hidden');
+  inspectedPoint={host,key,timestamp:p.timestamp};
+  const modes=(p.modes||'periodic').split(',').map(m=>m==='continuous'?'Непрерывный':'Каждые 30 секунд').join(', ');
+  tooltip.innerHTML=`<strong>${esc(host)}</strong><div class="tooltip-time">${esc(date(p.timestamp))}${p.samples>1 ? ` · окно ${history.bucket_seconds} с` : ''}</div><dl><dt>Средний пинг</dt><dd>${num(p.rtt_avg)} мс</dd><dt>Минимум / максимум</dt><dd>${num(p.rtt_min)} / ${num(p.rtt_max)} мс</dd><dt>Потери</dt><dd>${num(p.loss)} %</dd><dt>Отправлено / получено</dt><dd>${p.sent} / ${p.received}</dd><dt>Серий / ошибок</dt><dd>${p.samples} / ${p.errors}</dd></dl><div class="tooltip-mode">${esc(modes)}${p.samples>1?' · агрегированные данные':''}</div>`;
+  tooltip.hidden=false;
+  svg.setAttribute('aria-describedby',tooltip.id);
+  const anchor=circle.getBoundingClientRect();
+  const rect=tooltip.getBoundingClientRect();
+  const x=Math.max(8, Math.min(innerWidth-rect.width-8,anchor.x+anchor.width/2-rect.width/2));
+  let y=anchor.top-rect.height-14;
+  if(y<8)y=anchor.bottom+14;
+  y=Math.max(8,Math.min(innerHeight-rect.height-8,y));
+  tooltip.style.left=`${x}px`;
+  tooltip.style.top=`${y}px`;
+}
+function restoreChartPoint(){
+  if(!inspectedPoint)return;
+  const {host,key,timestamp}=inspectedPoint;
+  const svg=Array.from(document.querySelectorAll('.interactive-plot')).find(el=>el.dataset.host===host && el.dataset.key===key);
+  const index=history?.series[host]?.findIndex(p=>p.timestamp===timestamp) ?? -1;
+  if(svg && index>=0)showChartPoint(svg,index);else hideChartPoint();
+}
+function inspectAtPointer(event){
+  const svg=event.target.closest('.interactive-plot');
+  if(!svg)return;
+  const matrix=svg.getScreenCTM();
+  if(!matrix)return;
+  const cursor=new DOMPoint(event.clientX,event.clientY).matrixTransform(matrix.inverse());
+  const circles=Array.from(svg.querySelectorAll('[data-point]'));
+  const nearest=circles.reduce((best,c)=>!best || Math.abs(Number(c.getAttribute('cx'))-cursor.x)<Math.abs(Number(best.getAttribute('cx'))-cursor.x)?c:best,null);
+  if(nearest)showChartPoint(svg,Number(nearest.dataset.point));
+}
+$('charts').addEventListener('pointermove',inspectAtPointer);
+$('charts').addEventListener('click',inspectAtPointer);
+$('charts').addEventListener('pointerout',event=>{
+  const svg=event.target.closest('.interactive-plot');
+  if(svg && !svg.contains(event.relatedTarget) && event.pointerType!=='touch')hideChartPoint();
+});
+$('charts').addEventListener('focusin',event=>{
+  const svg=event.target.closest('.interactive-plot');
+  const first=svg?.querySelector('[data-point]');
+  const previous=inspectedPoint?.host===svg?.dataset.host && inspectedPoint?.key===svg?.dataset.key
+    ? history.series[svg.dataset.host].findIndex(p=>p.timestamp===inspectedPoint.timestamp) : -1;
+  if(first)showChartPoint(svg,previous>=0?previous:Number(first.dataset.point));
+});
+$('charts').addEventListener('focusout',hideChartPoint);
+$('charts').addEventListener('keydown',event=>{
+  const svg=event.target.closest('.interactive-plot');
+  if(!svg)return;
+  if(event.key==='Escape'){hideChartPoint();return;}
+  if(!['ArrowLeft','ArrowRight','Home','End'].includes(event.key))return;
+  event.preventDefault();
+  const points=Array.from(svg.querySelectorAll('[data-point]'));
+  let i=points.findIndex(p=>p.classList.contains('chart-selected'));
+  if(event.key==='Home')i=0;
+  else if(event.key==='End')i=points.length-1;
+  else i=Math.max(0,Math.min(points.length-1,i+(event.key==='ArrowRight'?1:-1)));
+  if(points[i])showChartPoint(svg,Number(points[i].dataset.point));
+});
+document.addEventListener('pointerdown',event=>{if(!event.target.closest('.interactive-plot'))hideChartPoint();});
+window.addEventListener('scroll',hideChartPoint,true);
+window.addEventListener('resize',hideChartPoint);
+function applyMode(settings){
+  $('mode').value=settings.mode;
+  $('mode').disabled=false;
+  $('mode-description').textContent=settings.mode==='continuous'
+    ? 'По 5 пакетов · новая серия сразу после предыдущей'
+    : '5 пакетов · каждые 30 секунд';
+}
+$('mode').addEventListener('change', async()=>{
+  const mode=$('mode').value;
+  savingMode=true;
+  $('mode').disabled=true;
+  $('mode-feedback').textContent='Сохранение…';
+  try{
+    const r=await fetch('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({mode}),signal:AbortSignal.timeout(4500)});
+    if(!r.ok)throw new Error(`HTTP ${r.status}`);
+    applyMode(await r.json());
+    $('mode-feedback').textContent='Сохранено · текущая серия завершится';
+  }catch(error){
+    if(latest)applyMode(latest);
+    $('mode-feedback').textContent='Не удалось подтвердить сохранение. Повторите попытку.';
+  }finally{savingMode=false;refresh();}
+});
 async function get(url){const r=await fetch(url,{signal:AbortSignal.timeout(4500)});if(!r.ok)throw new Error(`HTTP ${r.status}`);return r.json();}
 async function refresh(){
   if(busy)return;
@@ -54,7 +172,9 @@ async function refresh(){
   const period=$('period').value;
   try{
     const [status, data]=await Promise.all([get('/api/status'),get(`/api/history?hours=${period}`)]);
-    latest=status;serverOffset=status.server_time-Date.now()/1000;
+    latest=status;
+    if(!savingMode) applyMode(status);
+    serverOffset=status.server_time-Date.now()/1000;
     if(period===$('period').value)history=data;
     $('connection').textContent='● Мониторинг подключён';
     $('notice').hidden=true;
@@ -64,5 +184,5 @@ async function refresh(){
     $('notice').hidden=false;
   }finally{busy=false;renderCards();renderCharts();if(period!==$('period').value)refresh();}
 }
-$('period').addEventListener('change',()=>{history=null;renderCharts();refresh();});
+$('period').addEventListener('change',()=>{hideChartPoint();history=null;renderCharts();refresh();});
 renderCards();renderCharts();refresh();setInterval(refresh,5000);setInterval(renderCards,1000);
