@@ -6,11 +6,22 @@ let latest = null, history = null, serverOffset = 0, busy = false, savingMode = 
 const num = value => value == null ? '—' : Number(value).toLocaleString('ru-RU', {maximumFractionDigits:1});
 const date = ts => new Date(ts * 1000).toLocaleString('ru-RU');
 const esc = text => String(text).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-function renderCards() {
-  $('cards').innerHTML = hosts.map(host => {
-    const m = latest?.hosts[host];
-    const stale = m && Date.now()/1000 + serverOffset - m.timestamp > 75;
-    return `<article class="card"><div class="card-top"><span class="host">${host}</span><span class="badge ${stale ? '' : m?.state || ''}">${stale ? 'Данные устарели' : names[m?.state] || 'Ожидание'}</span></div><div class="metrics"><div class="metric"><small>Средний пинг</small><span class="value">${num(m?.rtt_avg)}</span><span class="unit">мс</span></div><div class="metric"><small>Потери</small><span class="value">${num(m?.loss)}</span><span class="unit">%</span></div></div><div class="card-bottom">${m ? `${date(m.timestamp)} · ответов ${m.received} из ${m.sent}` : 'Ожидание первого замера…'}</div>${m?.error ? `<div class="error-detail">${esc(m.error)}</div>` : ''}</article>`;
+function renderResults() {
+  $('results').innerHTML = hosts.map(host => {
+    const measurement = latest?.hosts[host];
+    const stale = measurement && Date.now() / 1000 + serverOffset - measurement.timestamp > 75;
+    const state = stale ? 'stale' : measurement?.state || 'pending';
+    const status = stale ? 'Данные устарели' : names[state] || 'Ожидание';
+    const measuredAt = measurement
+      ? `<time datetime="${new Date(measurement.timestamp * 1000).toISOString()}">${esc(date(measurement.timestamp))}</time>`
+      : '—';
+    return `<tr>
+      <th scope="row">${host}</th>
+      <td class="status ${state}">${status}${measurement?.error ? `<small>${esc(measurement.error)}</small>` : ''}</td>
+      <td class="number">${num(measurement?.rtt_avg)}</td>
+      <td class="number">${num(measurement?.loss)}</td>
+      <td class="measured-at">${measuredAt}</td>
+    </tr>`;
   }).join('');
 }
 function plot(points, key, hours, now, host) {
@@ -43,11 +54,17 @@ function renderCharts(){
   const selected=inspectedPoint ? {...inspectedPoint} : null;
   const focused=document.activeElement?.matches('.interactive-plot') ? {...document.activeElement.dataset} : null;
   const now=Date.now()/1000+serverOffset;
-  $('charts').innerHTML=hosts.map(host=>{
-    const points=history?.series[host] || [];
-    const errors=points.reduce((sum,p)=>sum+p.errors,0);
-    return `<article class="chart-row"><div class="chart-heading"><strong>${host}</strong><span class="chart-note">${history ? `Шаг графика: ${history.bucket_seconds} с${errors ? ` · ошибок замера: ${errors}`:''}`:'Загрузка истории…'}</span></div><div class="plots"><div><div class="plot-label"><span></span>Средний пинг · мс</div>${plot(points,'rtt_avg',history?.hours||24,now,host)}</div><div><div class="plot-label loss"><span></span>Потери пакетов · %</div>${plot(points,'loss',history?.hours||24,now,host)}</div></div></article>`;
-  }).join('');
+  $('charts').innerHTML = history ? hosts.map(host => {
+    const points = history.series[host] || [];
+    const errors = points.reduce((sum, point) => sum + point.errors, 0);
+    return `<article class="chart-row">
+      <h3>${host}${errors ? ` <small>Ошибок замера: ${errors}</small>` : ''}</h3>
+      <div class="plots">
+        <div><div class="plot-label">Пинг, мс</div>${plot(points, 'rtt_avg', history.hours, now, host)}</div>
+        <div><div class="plot-label">Потери, %</div>${plot(points, 'loss', history.hours, now, host)}</div>
+      </div>
+    </article>`;
+  }).join('') : '<p class="empty">История пока недоступна</p>';
   inspectedPoint=selected;
   if(focused){
     const svg=Array.from(document.querySelectorAll('.interactive-plot')).find(el=>el.dataset.host===focused.host && el.dataset.key===focused.key);
@@ -145,21 +162,19 @@ window.addEventListener('resize',hideChartPoint);
 function applyMode(settings){
   $('mode').value=settings.mode;
   $('mode').disabled=false;
-  $('mode-description').textContent=settings.mode==='continuous'
-    ? 'По 5 пакетов · новая серия сразу после предыдущей'
-    : '5 пакетов · каждые 30 секунд';
 }
 $('mode').addEventListener('change', async()=>{
   const mode=$('mode').value;
   savingMode=true;
   $('mode').disabled=true;
+  $('mode-feedback').hidden=false;
   $('mode-feedback').textContent='Сохранение…';
   try{
     const r=await fetch('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify({mode}),signal:AbortSignal.timeout(4500)});
     if(!r.ok)throw new Error(`HTTP ${r.status}`);
     applyMode(await r.json());
-    $('mode-feedback').textContent='Сохранено · текущая серия завершится';
+    $('mode-feedback').hidden=true;
   }catch(error){
     if(latest)applyMode(latest);
     $('mode-feedback').textContent='Не удалось подтвердить сохранение. Повторите попытку.';
@@ -176,13 +191,11 @@ async function refresh(){
     if(!savingMode) applyMode(status);
     serverOffset=status.server_time-Date.now()/1000;
     if(period===$('period').value)history=data;
-    $('connection').textContent='● Мониторинг подключён';
     $('notice').hidden=true;
   }catch(error){
-    $('connection').textContent='● Нет связи с сервером';
-    $('notice').textContent='Сервер недоступен. Показаны последние полученные данные; повторное подключение каждые 5 секунд.';
+    $('notice').textContent='Нет связи с сервером. Данные не обновляются.';
     $('notice').hidden=false;
-  }finally{busy=false;renderCards();renderCharts();if(period!==$('period').value)refresh();}
+  }finally{busy=false;renderResults();renderCharts();if(period!==$('period').value)refresh();}
 }
 $('period').addEventListener('change',()=>{hideChartPoint();history=null;renderCharts();refresh();});
-renderCards();renderCharts();refresh();setInterval(refresh,5000);setInterval(renderCards,1000);
+renderResults();renderCharts();refresh();setInterval(refresh,5000);setInterval(renderResults,1000);

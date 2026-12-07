@@ -1,10 +1,49 @@
 <!doctype html>
 <html lang="ru">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Сеть · мониторинг</title><link rel="stylesheet" href="/style.css"><script defer src="/app.js"></script></head>
-<body><main>
-<header><div><div class="eyebrow">NETWORK / LOCAL</div><h1>Пульс сети<span class="pulse"></span></h1><p>Доступность, задержка и потери пакетов</p></div><div class="session"><span id="connection">Подключение…</span><small id="mode-description">5 пакетов · каждые 30 секунд</small><label class="mode-control" for="mode">Режим проверок</label><select id="mode" disabled><option value="periodic">Каждые 30 секунд</option><option value="continuous">Непрерывный ping</option></select><small id="mode-feedback" role="status"></small></div></header>
-<div id="notice" role="status" hidden></div>
-<section id="cards" class="cards" aria-label="Состояние узлов"></section>
-<section class="history"><div class="section-title"><div><div class="eyebrow">ИСТОРИЯ ИЗМЕРЕНИЙ</div><h2>Качество соединения</h2></div><label>Период <select id="period"><option value="1">Последний час</option><option value="24" selected>Последние сутки</option><option value="168">7 дней</option><option value="720">30 дней</option></select></label></div><div id="charts"></div></section>
-<footer><span>ICMP · измерения с этого компьютера</span><span>История хранится 30 дней · время местное</span></footer>
-</main></body></html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Мониторинг сети</title>
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <main>
+    <header class="toolbar">
+      <h1>Мониторинг сети</h1>
+      <div class="control">
+        <label for="mode">Режим проверок</label>
+        <select id="mode" disabled>
+          <option value="periodic">Каждые 30 секунд</option>
+          <option value="continuous">Непрерывный ping</option>
+        </select>
+      </div>
+    </header>
+    <p id="mode-feedback" class="notice" role="status" hidden></p>
+    <p id="notice" class="notice" role="status">Подключение к серверу…</p>
+    <div class="table-wrap">
+      <table aria-label="Последние замеры по узлам">
+        <thead>
+          <tr><th scope="col">Узел</th><th scope="col">Статус</th><th scope="col">Пинг, мс</th><th scope="col">Потери, %</th><th scope="col">Замер</th></tr>
+        </thead>
+        <tbody id="results"></tbody>
+      </table>
+    </div>
+    <section aria-labelledby="history-heading">
+      <div class="toolbar">
+        <h2 id="history-heading">История</h2>
+        <div class="control">
+          <label for="period">Период</label>
+          <select id="period">
+            <option value="1">Последний час</option>
+            <option value="24" selected>Последние сутки</option>
+            <option value="168">7 дней</option>
+            <option value="720">30 дней</option>
+          </select>
+        </div>
+      </div>
+      <div id="charts"></div>
+    </section>
+  </main>
+</body>
+</html>
