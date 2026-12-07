@@ -310,7 +310,7 @@ def main():
                          help='Использовать обычную локальную сеть вместо VPN')
     sharing.add_argument('--no-share', action='store_true', help='Выключить обмен замерами')
     parser.add_argument('--vpn-peer', action='append', type=IPv4Address, metavar='IP',
-                        help='Дополнительный адрес экземпляра в VPN, можно повторять')
+                        help='Не обязателен: машины в VPN находятся автоматически. Можно повторять')
     args = parser.parse_args()
     if args.share_lan and (args.share_lan.ip.is_unspecified or args.share_lan.ip.is_multicast
                            or args.share_lan.ip.is_loopback or args.share_lan.network.prefixlen < 8):
@@ -333,8 +333,8 @@ def main():
         vpn = vpn_interface()
         if vpn:
             interface, device = vpn
-            seeds = ('10.69.0.1', '10.69.0.65', *(args.vpn_peer or ()))
-            peers = LanPeers(interface, vpn_device=device, seeds=seeds)
+            # Other instances are found by sweeping the whole VPN subnet.
+            peers = LanPeers(interface, vpn_device=device, seeds=args.vpn_peer or ())
         else:
             logging.warning('Маршрут через WireGuard не найден. Запущена локальная панель.')
     server = ThreadingHTTPServer(('127.0.0.1', args.port), handler_for(store, settings, peers))

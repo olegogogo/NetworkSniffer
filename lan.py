@@ -2,6 +2,7 @@
 from http.client import HTTPConnection, HTTPException
 from ipaddress import IPv4Address, IPv4Interface
 import json
+import logging
 import math
 import socket
 import subprocess
@@ -13,6 +14,10 @@ PORT = 8766
 PROTOCOL = 'networksniffer/1'
 PERIODS = (1, 24, 168, 720)
 MAX_RESPONSE = 2 * 1024 * 1024
+ANNOUNCE_SECONDS = 4
+SWEEP_SECONDS = 15
+ROUTE_TTL = 600
+ALONE_WARNING_SECONDS = 60
 
 
 def valid_number(value):
@@ -87,6 +92,7 @@ class LanPeers:
         self.name = socket.gethostname()[:100]
         self.lock = Lock()
         self.seen = {}
+        self.routes = {}  # address -> (goes through the VPN device, checked at)
 
     def on_subnet(self, address):
         ip = IPv4Address(address)
@@ -119,13 +125,31 @@ class LanPeers:
         routes = ip_info('route', 'get', address, 'from', self.address)
         return bool(routes and routes[0].get('dev') == self.vpn_device)
 
-    def announcement_targets(self):
+    def routed_via_vpn(self, address):
+        # Route lookups spawn `ip`, so cache them for the subnet sweep.
+        now = time.monotonic()
+        cached = self.routes.get(address)
+        if cached is None or now - cached[1] > ROUTE_TTL:
+            cached = self.routes[address] = (self.via_vpn(address), now)
+        return cached[0]
+
+    def announcement_targets(self, sweep=False):
         if not self.vpn_device:
             return [GROUP]
         addresses = set(self.seeds)
         addresses.update(peer['id'] for peer in self.list())
-        return sorted(ip for ip in addresses
-                      if ip != self.address and self.on_subnet(ip) and self.via_vpn(ip))
+        if sweep:
+            # No fixed addresses: probe every host of the VPN subnet.
+            addresses.update(str(ip) for ip in self.interface.network.hosts())
+        return sorted((ip for ip in addresses
+                       if ip != self.address and self.on_subnet(ip) and self.routed_via_vpn(ip)),
+                      key=IPv4Address)
+
+    def alone_hint(self):
+        device = self.vpn_device or 'имя_интерфейса'
+        return ('Другие компьютеры не найдены. Запустите приложение на второй машине. '
+                f'Если включён ufw, откройте порт {PORT} на обеих: '
+                f'sudo ufw allow in on {device} to any port {PORT}')
 
     def open(self):
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -147,12 +171,21 @@ class LanPeers:
 
     def discover(self, sock, stop):
         packet = json.dumps(dict(protocol=PROTOCOL, name=self.name)).encode()
+        started = time.monotonic()
+        warned = False
         with sock:
-            next_announce = 0
+            next_announce = next_sweep = 0
             while not stop.is_set():
-                if time.monotonic() >= next_announce:
-                    next_announce = time.monotonic() + 4
-                    for address in self.announcement_targets():
+                now = time.monotonic()
+                if now >= next_announce:
+                    next_announce = now + ANNOUNCE_SECONDS
+                    sweep = self.vpn_device is not None and now >= next_sweep
+                    if sweep:
+                        next_sweep = now + SWEEP_SECONDS
+                    if not warned and not self.list() and now - started >= ALONE_WARNING_SECONDS:
+                        warned = True
+                        logging.warning(self.alone_hint())
+                    for address in self.announcement_targets(sweep):
                         try:
                             sock.sendto(packet, (address, PORT))
                         except OSError:

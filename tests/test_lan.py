@@ -33,6 +33,25 @@ class LanTests(unittest.TestCase):
         checked = {call.args[2] for call in routes.call_args_list}
         self.assertEqual(checked, {'10.69.0.1', '10.69.0.106'})
 
+    def test_sweep_announces_to_whole_vpn_subnet_without_fixed_addresses(self):
+        peers = LanPeers(IPv4Interface('10.69.0.105/24'), vpn_device='wg0')
+        def route_for(_route, _get, address, _from, _source):
+            return [{'dev': 'eth0' if address == '10.69.0.7' else 'wg0'}]
+        with patch('lan.ip_info', side_effect=route_for) as routes:
+            self.assertEqual(peers.announcement_targets(), [])
+            targets = peers.announcement_targets(sweep=True)
+            self.assertEqual(len(targets), 252)  # 254 hosts minus itself and the non-VPN route
+            self.assertNotIn('10.69.0.105', targets)
+            self.assertNotIn('10.69.0.7', targets)
+            self.assertEqual(targets[:2], ['10.69.0.1', '10.69.0.2'])
+            lookups = routes.call_count
+            peers.announcement_targets(sweep=True)
+            self.assertEqual(routes.call_count, lookups)  # route checks are cached
+
+    def test_hint_names_vpn_interface_for_firewall(self):
+        peers = LanPeers(IPv4Interface('10.69.0.105/24'), vpn_device='wg0')
+        self.assertIn('sudo ufw allow in on wg0 to any port 8766', peers.alone_hint())
+
     def test_discovery_ignores_invalid_and_expires_old_peers(self):
         peers = LanPeers(IPv4Interface('192.168.10.2/24'))
         announcement = json.dumps({'protocol': PROTOCOL, 'name': 'workstation'}).encode()
