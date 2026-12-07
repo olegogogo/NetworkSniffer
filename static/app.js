@@ -10,7 +10,7 @@ function renderResults() {
   $('results').innerHTML = hosts.map(host => {
     const measurement = latest?.hosts[host];
     const stale = measurement && Date.now() / 1000 + serverOffset - measurement.timestamp > 75;
-    const state = stale ? 'stale' : measurement?.state || 'pending';
+    const state = stale ? 'stale' : Object.hasOwn(names, measurement?.state) ? measurement.state : 'pending';
     const status = stale ? 'Данные устарели' : names[state] || 'Ожидание';
     const measuredAt = measurement
       ? `<time datetime="${new Date(measurement.timestamp * 1000).toISOString()}">${esc(date(measurement.timestamp))}</time>`
@@ -56,7 +56,7 @@ function renderCharts(){
   const now=Date.now()/1000+serverOffset;
   $('charts').innerHTML = history ? hosts.map(host => {
     const points = history.series[host] || [];
-    const errors = points.reduce((sum, point) => sum + point.errors, 0);
+    const errors = points.reduce((sum, point) => sum + Number(point.errors), 0);
     return `<article class="chart-row">
       <h3>${host}${errors ? ` <small>Ошибок замера: ${errors}</small>` : ''}</h3>
       <div class="plots">
@@ -100,7 +100,7 @@ function showChartPoint(svg, index){
   guide.removeAttribute('hidden');
   inspectedPoint={host,key,timestamp:p.timestamp};
   const modes=(p.modes||'periodic').split(',').map(m=>m==='continuous'?'Непрерывный':'Каждые 30 секунд').join(', ');
-  tooltip.innerHTML=`<strong>${esc(host)}</strong><div class="tooltip-time">${esc(date(p.timestamp))}${p.samples>1 ? ` · окно ${history.bucket_seconds} с` : ''}</div><dl><dt>Средний пинг</dt><dd>${num(p.rtt_avg)} мс</dd><dt>Минимум / максимум</dt><dd>${num(p.rtt_min)} / ${num(p.rtt_max)} мс</dd><dt>Потери</dt><dd>${num(p.loss)} %</dd><dt>Отправлено / получено</dt><dd>${p.sent} / ${p.received}</dd><dt>Серий / ошибок</dt><dd>${p.samples} / ${p.errors}</dd></dl><div class="tooltip-mode">${esc(modes)}${p.samples>1?' · агрегированные данные':''}</div>`;
+  tooltip.innerHTML=`<strong>${esc(host)}</strong><div class="tooltip-time">${esc(date(p.timestamp))}${p.samples>1 ? ` · окно ${num(history.bucket_seconds)} с` : ''}</div><dl><dt>Средний пинг</dt><dd>${num(p.rtt_avg)} мс</dd><dt>Минимум / максимум</dt><dd>${num(p.rtt_min)} / ${num(p.rtt_max)} мс</dd><dt>Потери</dt><dd>${num(p.loss)} %</dd><dt>Отправлено / получено</dt><dd>${num(p.sent)} / ${num(p.received)}</dd><dt>Серий / ошибок</dt><dd>${num(p.samples)} / ${num(p.errors)}</dd></dl><div class="tooltip-mode">${esc(modes)}${p.samples>1?' · агрегированные данные':''}</div>`;
   tooltip.hidden=false;
   svg.setAttribute('aria-describedby',tooltip.id);
   const anchor=circle.getBoundingClientRect();
@@ -176,26 +176,91 @@ $('mode').addEventListener('change', async()=>{
     applyMode(await r.json());
     $('mode-feedback').hidden=true;
   }catch(error){
-    if(latest)applyMode(latest);
+    if(latest && !$('peer').value)applyMode(latest);
     $('mode-feedback').textContent='Не удалось подтвердить сохранение. Повторите попытку.';
   }finally{savingMode=false;refresh();}
 });
 async function get(url){const r=await fetch(url,{signal:AbortSignal.timeout(4500)});if(!r.ok)throw new Error(`HTTP ${r.status}`);return r.json();}
-async function refresh(){
-  if(busy)return;
-  busy=true;
-  const period=$('period').value;
-  try{
-    const [status, data]=await Promise.all([get('/api/status'),get(`/api/history?hours=${period}`)]);
-    latest=status;
-    if(!savingMode) applyMode(status);
-    serverOffset=status.server_time-Date.now()/1000;
-    if(period===$('period').value)history=data;
-    $('notice').hidden=true;
-  }catch(error){
-    $('notice').textContent='Нет связи с сервером. Данные не обновляются.';
-    $('notice').hidden=false;
-  }finally{busy=false;renderResults();renderCharts();if(period!==$('period').value)refresh();}
+async function refreshPeers() {
+  const discovery = await get('/api/peers');
+  $('peer-control').hidden = !discovery.enabled;
+  const select = $('peer');
+  const selected = select.value;
+  const options = [new Option('Этот компьютер', '')];
+  for (const peer of discovery.peers) {
+    options.push(new Option(`${peer.name} (${peer.id})`, peer.id));
+  }
+  if (selected && !discovery.peers.some(peer => peer.id === selected)) {
+    options.push(new Option(`${selected} (недоступен)`, selected));
+  }
+  if (options.length !== select.options.length ||
+      options.some((option, i) => option.value !== select.options[i].value || option.text !== select.options[i].text)) {
+    select.replaceChildren(...options);
+    select.value = selected;
+  }
 }
-$('period').addEventListener('change',()=>{hideChartPoint();history=null;renderCharts();refresh();});
-renderResults();renderCharts();refresh();setInterval(refresh,5000);setInterval(renderResults,1000);
+
+async function refresh() {
+  if (busy) return;
+  busy = true;
+  const period = $('period').value;
+  const peer = $('peer').value;
+  const currentView = () => period === $('period').value && peer === $('peer').value;
+  const discovery = refreshPeers().catch(() => {});
+  try {
+    let status, data;
+    if (peer) {
+      const query = new URLSearchParams({peer, hours: period});
+      ({status, history: data} = await get(`/api/peer-measurements?${query}`));
+    } else {
+      [status, data] = await Promise.all([get('/api/status'), get(`/api/history?hours=${period}`)]);
+    }
+    if (!currentView()) return;
+    latest = status;
+    history = data;
+    if (!peer && !savingMode) applyMode(status);
+    serverOffset = status.server_time - Date.now() / 1000;
+    $('notice').hidden = true;
+  } catch (error) {
+    if (!currentView()) return;
+    $('notice').textContent = peer
+      ? 'Выбранный компьютер недоступен. Данные не обновляются.'
+      : 'Нет связи с сервером. Данные не обновляются.';
+    $('notice').hidden = false;
+  } finally {
+    await discovery;
+    busy = false;
+    if (currentView()) {
+      renderResults();
+      renderCharts();
+    } else {
+      refresh();
+    }
+  }
+}
+
+$('peer').addEventListener('change', () => {
+  const remote = Boolean($('peer').value);
+  latest = null;
+  history = null;
+  hideChartPoint();
+  $('mode-control').hidden = remote;
+  $('mode').disabled = true;
+  $('mode-feedback').hidden = true;
+  $('notice').textContent = 'Загрузка замеров…';
+  $('notice').hidden = false;
+  renderResults();
+  renderCharts();
+  refresh();
+});
+$('period').addEventListener('change', () => {
+  hideChartPoint();
+  history = null;
+  renderCharts();
+  refresh();
+});
+renderResults();
+renderCharts();
+refresh();
+setInterval(refresh, 5000);
+setInterval(renderResults, 1000);

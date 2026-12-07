@@ -11,7 +11,11 @@
   <main>
     <header class="toolbar">
       <h1>Мониторинг сети</h1>
-      <div class="control">
+      <div id="peer-control" class="control" hidden>
+        <label for="peer">Компьютер</label>
+        <select id="peer"><option value="">Этот компьютер</option></select>
+      </div>
+      <div id="mode-control" class="control">
         <label for="mode">Режим проверок</label>
         <select id="mode" disabled>
           <option value="periodic">Каждые 30 секунд</option>
