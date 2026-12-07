@@ -3,6 +3,7 @@
 import argparse
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from ipaddress import IPv4Address, IPv4Interface, IPv4Network
 import json
 import logging
 import math
@@ -16,6 +17,8 @@ import subprocess
 import threading
 import time
 from urllib.parse import parse_qs, urlparse
+
+from lan import LanPeers, PERIODS, PORT as LAN_PORT, PROTOCOL, vpn_interface
 
 ROOT = Path(__file__).resolve().parent
 HOSTS = ('10.69.0.65', '10.69.0.1', 'google.com')
@@ -198,25 +201,52 @@ def monitor(store, stop, settings):
         worker.join(timeout=18)
 
 
-def handler_for(store, settings=None):
+def requested_hours(query):
+    hours = int(parse_qs(query, keep_blank_values=True).get('hours', ['24'])[0])
+    if hours not in PERIODS:
+        raise ValueError('Допустимые периоды: 1, 24, 168, 720')
+    return hours
+
+
+def measurement_status(store, settings):
+    return dict(server_time=time.time(), **settings.snapshot(), hosts=store.latest())
+
+
+def handler_for(store, settings=None, peers=None, *, shared=False):
     settings = settings or MonitorSettings(store)
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             parsed = urlparse(self.path)
             try:
+                if shared:
+                    if (not peers.on_subnet(self.client_address[0])
+                            or self.headers.get('Host') != f'{peers.address}:{LAN_PORT}'
+                            or not peers.via_vpn(self.client_address[0])):
+                        return self.json_response({'error': 'Доступ только из локальной подсети'}, 403)
+                    if parsed.path != '/measurements':
+                        return self.json_response({'error': 'Не найдено'}, 404)
+                    return self.json_response(dict(protocol=PROTOCOL,
+                        status=measurement_status(store, settings),
+                        history=store.history(requested_hours(parsed.query))))
+                if parsed.path == '/api/peers':
+                    return self.json_response(dict(enabled=peers is not None, peers=peers.list() if peers else []))
+                if parsed.path == '/api/peer-measurements':
+                    hours = requested_hours(parsed.query)
+                    peer = parse_qs(parsed.query).get('peer', [''])[0]
+                    if not peers:
+                        return self.json_response({'error': 'Обнаружение выключено'}, 404)
+                    try:
+                        return self.json_response(peers.measurements(peer, hours))
+                    except KeyError:
+                        return self.json_response({'error': 'Компьютер не найден в сети'}, 404)
+                    except (OSError, ValueError):
+                        return self.json_response({'error': 'Нет данных с выбранного компьютера'}, 502)
                 if parsed.path == '/api/status':
-                    return self.json_response(dict(server_time=time.time(), **settings.snapshot(),
-                                                   hosts=store.latest()))
+                    return self.json_response(measurement_status(store, settings))
                 if parsed.path == '/api/settings':
                     return self.json_response(settings.snapshot())
                 if parsed.path == '/api/history':
-                    try:
-                        hours = int(parse_qs(parsed.query).get('hours', ['24'])[0])
-                        if hours not in (1, 24, 168, 720):
-                            raise ValueError()
-                    except ValueError:
-                        return self.json_response({'error': 'hours: допустимы 1, 24, 168, 720'}, 400)
-                    return self.json_response(store.history(hours))
+                    return self.json_response(store.history(requested_hours(parsed.query)))
                 files = {'/': ('index.html', 'text/html; charset=utf-8'),
                          '/app.js': ('app.js', 'text/javascript; charset=utf-8'),
                          '/style.css': ('style.css', 'text/css; charset=utf-8')}
@@ -224,12 +254,14 @@ def handler_for(store, settings=None):
                     return self.json_response({'error': 'Не найдено'}, 404)
                 name, mime = files[parsed.path]
                 self.respond((ROOT / 'static' / name).read_bytes(), mime)
+            except ValueError:
+                self.json_response({'error': 'Некорректные параметры запроса'}, 400)
             except Exception:
                 logging.exception('Ошибка HTTP')
                 self.json_response({'error': 'Внутренняя ошибка сервера'}, 500)
 
         def do_POST(self):
-            if urlparse(self.path).path != '/api/settings':
+            if shared or urlparse(self.path).path != '/api/settings':
                 return self.json_response({'error': 'Не найдено'}, 404)
             # Only same-origin JSON requests may change local settings.
             origin = self.headers.get('Origin')
@@ -273,13 +305,50 @@ def main():
     parser = argparse.ArgumentParser(description='Локальный мониторинг пинга')
     parser.add_argument('--port', type=int, default=8080)
     parser.add_argument('--db', type=Path, default=ROOT / 'data' / 'monitor.sqlite3')
+    sharing = parser.add_mutually_exclusive_group()
+    sharing.add_argument('--share-lan', type=IPv4Interface, metavar='IP/PREFIX',
+                         help='Использовать обычную локальную сеть вместо VPN')
+    sharing.add_argument('--no-share', action='store_true', help='Выключить обмен замерами')
+    parser.add_argument('--vpn-peer', action='append', type=IPv4Address, metavar='IP',
+                        help='Дополнительный адрес экземпляра в VPN, можно повторять')
     args = parser.parse_args()
+    if args.share_lan and (args.share_lan.ip.is_unspecified or args.share_lan.ip.is_multicast
+                           or args.share_lan.ip.is_loopback or args.share_lan.network.prefixlen < 8):
+        parser.error('--share-lan: укажите IPv4-адрес сетевого интерфейса и префикс его подсети')
+    vpn_network = IPv4Network('10.69.0.0/24')
+    if any(ip not in vpn_network or ip in (vpn_network.network_address, vpn_network.broadcast_address)
+           for ip in args.vpn_peer or ()):
+        parser.error('--vpn-peer: укажите адрес компьютера в 10.69.0.0/24')
+    if args.vpn_peer and (args.share_lan or args.no_share):
+        parser.error('--vpn-peer используется только в режиме VPN')
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
     if not shutil.which('ping'):
         parser.error('Не найден ping. Установите пакет iputils-ping.')
     store = Store(args.db)
     settings = MonitorSettings(store)
-    server = ThreadingHTTPServer(('127.0.0.1', args.port), handler_for(store, settings))
+    peers = None
+    if args.share_lan:
+        peers = LanPeers(args.share_lan)
+    elif not args.no_share:
+        vpn = vpn_interface()
+        if vpn:
+            interface, device = vpn
+            seeds = ('10.69.0.1', '10.69.0.65', *(args.vpn_peer or ()))
+            peers = LanPeers(interface, vpn_device=device, seeds=seeds)
+        else:
+            logging.warning('Маршрут через WireGuard не найден. Запущена локальная панель.')
+    server = ThreadingHTTPServer(('127.0.0.1', args.port), handler_for(store, settings, peers))
+    shared_server = None
+    if peers:
+        try:
+            shared_server = ThreadingHTTPServer((peers.address, LAN_PORT),
+                                                handler_for(store, settings, peers, shared=True))
+            discovery_socket = peers.open()
+        except OSError as exc:
+            server.server_close()
+            if shared_server:
+                shared_server.server_close()
+            parser.error(f'Не удалось запустить обмен в локальной сети: {exc}')
     server.daemon_threads = True
     stop = threading.Event()
     worker = threading.Thread(target=monitor, args=(store, stop, settings), name='monitor', daemon=True)
@@ -287,6 +356,12 @@ def main():
         raise KeyboardInterrupt
     signal.signal(signal.SIGTERM, interrupt)
     worker.start()
+    if shared_server:
+        threading.Thread(target=shared_server.serve_forever, daemon=True).start()
+        discovery = threading.Thread(target=peers.discover, args=(discovery_socket, stop), daemon=True)
+        discovery.start()
+        logging.info('Обмен замерами: %s (%s), TCP и UDP %s',
+                     peers.address, peers.vpn_device or 'LAN', LAN_PORT)
     logging.info('Интерфейс: http://127.0.0.1:%s · база: %s', args.port, args.db)
     try:
         server.serve_forever(poll_interval=0.25)
@@ -295,6 +370,10 @@ def main():
     finally:
         stop.set()
         server.server_close()
+        if shared_server:
+            shared_server.shutdown()
+            shared_server.server_close()
+            discovery.join(timeout=1)
         worker.join(timeout=18)
 
 
