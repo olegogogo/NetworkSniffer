@@ -176,27 +176,44 @@ $('mode').addEventListener('change', async()=>{
     applyMode(await r.json());
     $('mode-feedback').hidden=true;
   }catch(error){
-    if(latest && !$('peer').value)applyMode(latest);
+    if(latest && !selectedPeer)applyMode(latest);
     $('mode-feedback').textContent='Не удалось подтвердить сохранение. Повторите попытку.';
   }finally{savingMode=false;refresh();}
 });
 async function get(url){const r=await fetch(url,{signal:AbortSignal.timeout(4500)});if(!r.ok)throw new Error(`HTTP ${r.status}`);return r.json();}
+let selectedPeer = "";
+let viewRevision = 0;
+
 async function refreshPeers() {
   const discovery = await get('/api/peers');
-  $('peer-control').hidden = !discovery.enabled;
-  const select = $('peer');
-  const selected = select.value;
-  const options = [new Option('Этот компьютер', '')];
-  for (const peer of discovery.peers) {
-    options.push(new Option(`${peer.name} (${peer.id})`, peer.id));
+  $('peer-list').hidden = !discovery.enabled;
+  const rows = $('peer-rows');
+  const existing = new Map(Array.from(rows.rows, row => [row.dataset.peer, row]));
+  rows.querySelector('.peer-empty')?.remove();
+
+  for (const {id, name} of discovery.peers) {
+    const row = existing.get(id) || rows.insertRow();
+    existing.delete(id);
+    if (!row.cells.length) {
+      row.dataset.peer = id;
+      row.insertCell();
+      row.insertCell().textContent = id;
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.textContent = 'Перейти';
+      row.insertCell().append(button);
+      button.addEventListener('click', () => selectPeer(id, row.cells[0].textContent));
+    }
+    row.cells[0].textContent = name;
+    row.querySelector('button').setAttribute('aria-label', `Перейти: ${name} (${id})`);
   }
-  if (selected && !discovery.peers.some(peer => peer.id === selected)) {
-    options.push(new Option(`${selected} (недоступен)`, selected));
-  }
-  if (options.length !== select.options.length ||
-      options.some((option, i) => option.value !== select.options[i].value || option.text !== select.options[i].text)) {
-    select.replaceChildren(...options);
-    select.value = selected;
+
+  for (const row of existing.values()) row.remove();
+  if (!rows.rows.length) {
+    const cell = rows.insertRow().insertCell();
+    cell.className = 'peer-empty';
+    cell.colSpan = 3;
+    cell.textContent = 'Другие машины пока не обнаружены';
   }
 }
 
@@ -204,8 +221,9 @@ async function refresh() {
   if (busy) return;
   busy = true;
   const period = $('period').value;
-  const peer = $('peer').value;
-  const currentView = () => period === $('period').value && peer === $('peer').value;
+  const peer = selectedPeer;
+  const revision = viewRevision;
+  const currentView = () => revision === viewRevision;
   const discovery = refreshPeers().catch(() => {});
   try {
     let status, data;
@@ -239,8 +257,12 @@ async function refresh() {
   }
 }
 
-$('peer').addEventListener('change', () => {
-  const remote = Boolean($('peer').value);
+function selectPeer(id, name) {
+  selectedPeer = id;
+  viewRevision++;
+  const remote = Boolean(id);
+  $('measurement-heading').textContent = remote ? `${name} (${id})` : 'Этот компьютер';
+  $('peer-back').hidden = !remote;
   latest = null;
   history = null;
   hideChartPoint();
@@ -251,9 +273,12 @@ $('peer').addEventListener('change', () => {
   $('notice').hidden = false;
   renderResults();
   renderCharts();
+  $('measurement-heading').focus();
   refresh();
-});
+}
+$('peer-back').addEventListener('click', () => selectPeer(''));
 $('period').addEventListener('change', () => {
+  viewRevision++;
   hideChartPoint();
   history = null;
   renderCharts();

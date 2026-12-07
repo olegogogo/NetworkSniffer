@@ -11,10 +11,21 @@
   <main>
     <header class="toolbar">
       <h1>Мониторинг сети</h1>
-      <div id="peer-control" class="control" hidden>
-        <label for="peer">Компьютер</label>
-        <select id="peer"><option value="">Этот компьютер</option></select>
+    </header>
+    <section id="peer-list" aria-labelledby="peer-heading" hidden>
+      <h2 id="peer-heading">Список обнаруженных машин</h2>
+      <div class="table-wrap">
+        <table aria-labelledby="peer-heading">
+          <thead>
+            <tr><th scope="col">Компьютер</th><th scope="col">IP-адрес</th><th scope="col">Статистика</th></tr>
+          </thead>
+          <tbody id="peer-rows"></tbody>
+        </table>
       </div>
+    </section>
+    <div class="toolbar">
+      <h2 id="measurement-heading" tabindex="-1">Этот компьютер</h2>
+      <button id="peer-back" type="button" hidden>Вернуться к этому компьютеру</button>
       <div id="mode-control" class="control">
         <label for="mode">Режим проверок</label>
         <select id="mode" disabled>
@@ -22,11 +33,11 @@
           <option value="continuous">Непрерывный ping</option>
         </select>
       </div>
-    </header>
+    </div>
     <p id="mode-feedback" class="notice" role="status" hidden></p>
     <p id="notice" class="notice" role="status">Подключение к серверу…</p>
     <div class="table-wrap">
-      <table aria-label="Последние замеры по узлам">
+      <table aria-labelledby="measurement-heading">
         <thead>
           <tr><th scope="col">Узел</th><th scope="col">Статус</th><th scope="col">Пинг, мс</th><th scope="col">Потери, %</th><th scope="col">Замер</th></tr>
         </thead>
